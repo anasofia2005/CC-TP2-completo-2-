@@ -148,7 +148,58 @@ Seletividade: é o resultado do `for` acima (0 datagramas para sub3). Rajada: us
 `pub1-rajada.conf` (1000 publicações a 500 por segundo), com 10 % de perda em L1, e confirma
 `RESULTADO: OK` em sub1.
 
-## 9. O que guardar para o relatório
+## 9. Fase 3: G1 e G2 com perda
+
+Mesmos nós da fase 2 (broker1, pub1, sub1 a sub3), com 10 ou 20 % de perda em L1 e as
+configurações `g2-*.conf` (broker: `broker1.conf`):
+
+```
+"$P/run.sh" broker     --id broker1 --config "$P/core/configs/broker1.conf"
+"$P/run.sh" subscriber --id sub1    --config "$P/core/configs/g2-sub1.conf"   # G2
+"$P/run.sh" subscriber --id sub2    --config "$P/core/configs/g2-sub2.conf"   # G1
+"$P/run.sh" subscriber --id sub3    --config "$P/core/configs/g2-sub3.conf"   # G1 (mínimo)
+"$P/run.sh" publisher  --id pub1    --config "$P/core/configs/g2-pub1.conf"
+```
+
+Esperado: os três completos; **sub1 com 0 repetidas** (G2); sub2 e sub3 com repetidas (G1:
+sub3 pediu qos=1 a um fluxo qos=2, recebe o mínimo). Na captura, filtrem
+`udp[9] & 3 == 2` (DATA com qos=2) e `udp[9] & 4 != 0` (retransmissões): há retransmissões
+para sub1 e mesmo assim o registo não tem repetições.
+
+## 10. Fase 4: três brokers em linha
+
+Nós broker1 (10.0.3.20), broker2 (10.0.4.20), broker3 (10.0.5.20), pub1, sub4, sub5 e sub6.
+Caminho dos dados: pub1 →L1→ broker1 →L2→ broker2 →L3→ broker3 →L4→ sub4/sub5, por isso
+cada ligação L1 a L4 tem um salto diferente. Capturem **em cada ligação** (r2 para L2, r3 para
+L3, ...) antes de lançar:
+
+```
+IF=$(ip -o -4 addr show | awk '/10\.0\.12\./ {print $2}'); tcpdump -n -i $IF -w /tmp/tp2/F4-L2.pcap
+```
+
+Lancem os brokers primeiro (qualquer ordem; o de menor IP liga ao vizinho, o outro espera 3 s
+e liga ele, se for preciso), depois os subscritores e o publicador (`start_after = 8`):
+
+```
+"$P/run.sh" broker     --id broker1 --config "$P/core/configs/f4-broker1.conf"
+"$P/run.sh" broker     --id broker2 --config "$P/core/configs/f4-broker2.conf"
+"$P/run.sh" broker     --id broker3 --config "$P/core/configs/f4-broker3.conf"
+"$P/run.sh" subscriber --id sub4    --config "$P/core/configs/f4-sub4.conf"   # em broker3
+"$P/run.sh" subscriber --id sub5    --config "$P/core/configs/f4-sub5.conf"   # at = 15 subscribe
+"$P/run.sh" subscriber --id sub6    --config "$P/core/configs/f4-sub6.conf"   # em broker2, at = 18 unsubscribe
+"$P/run.sh" publisher  --id pub1    --config "$P/core/configs/f4-pub1.conf"
+```
+
+Esperado (verificado com estes ficheiros em loopback): sub4 recebe as 400 de north/station7;
+sub5 só as temperaturas publicadas depois dos 15 s (cerca de 130); sub6 só as de antes dos 18 s
+(cerca de 100). No fim, cada broker escreve no stderr, por vizinho, `controlo enviado=…
+(rotas enviadas=… recebidas=…) dados enviados=… retx=…`: em L2 e L3 devem passar 400 DATA
+(não 500: as 100 de `east/...` não têm interessados e não saem de broker1). Para comparar com
+flooding, repitam com `export BROKER_FORWARDING=flood` nos três brokers: passam 500 DATA em
+cada ligação e nenhuma mensagem de rotas. Na captura: `udp[8] == 1` conta os DATA e `tcp`
+mostra o HELLO (role=3), os ROUTE_ADD (tipo 9) e ROUTE_DEL (tipo 10).
+
+## 11. O que guardar para o relatório
 
 - `T1-L1.pcap`, `T2-L1.pcap`, ... e as capturas de ecrã do Wireshark.
 - A saída do `analisar_logs.py` de cada teste (copiem para um ficheiro `resultados/Tn.txt`).

@@ -41,7 +41,7 @@
 // Diagrama de sequência. actors: lista de nomes; msgs: lista de dicionários
 // (a: origem, b: destino, label: conteúdo, udp: bool, lost: bool).
 // Linha contínua = TCP (SubControl); tracejada = UDP (EventCast); × = perdido.
-#let seqdiag(actors, msgs, width: 12.2cm, row: 21pt) = {
+#let seqdiag(actors, msgs, width: 12.2cm, row: 21pt, fs: 6.3pt) = {
   let n = actors.len()
   let gap = width / n
   let xs = range(n).map(i => gap * (i + 0.5))
@@ -51,8 +51,9 @@
   let verm = rgb("#c0392b")
   block(width: width, height: h, breakable: false, {
     for (i, a) in actors.enumerate() {
-      place(top + left, dx: xs.at(i) - 1.7cm, dy: 0pt,
-        box(width: 3.4cm, height: 16pt, fill: luma(235), stroke: 0.5pt,
+      let bw = calc.min(3.4cm, gap - 6pt)
+      place(top + left, dx: xs.at(i) - bw / 2, dy: 0pt,
+        box(width: bw, height: 16pt, fill: luma(235), stroke: 0.5pt,
           radius: 2pt, align(center + horizon,
             text(size: 7.5pt, weight: "bold", a))))
       place(top + left, line(start: (xs.at(i), 16pt), end: (xs.at(i), h),
@@ -79,8 +80,8 @@
       place(top + left, dx: calc.min(x1, x2), dy: y - 19pt,
         box(width: calc.abs(x2 - x1), height: 17pt,
           align(center + bottom, {
-            show raw: set text(size: 6.3pt)
-            text(size: 6.3pt, fill: cor, m.label)
+            show raw: set text(size: fs)
+            text(size: fs, fill: cor, m.label)
           })))
     }
   })
@@ -114,8 +115,8 @@
   #text(size: 14pt, weight: "bold")[Um Sistema de Publicação/Subscrição para \
   Vigilância e Alerta Ambiental: os Protocolos SubControl e EventCast]
   #v(0.9em)
-  Nome 1 (a00000), Nome 2 (a00000), Nome 3 (a00000) \
-  #text(size: 9pt)[Grupo PLx-Gy · Licenciatura em Engenharia Informática \
+  Rufino Moreno, Ana Sofia Vasconcelos, Francisco Duarte Fernandes \
+  #text(size: 9pt)[Grupo PL75 · Licenciatura em Engenharia Informática \
   Universidade do Minho · Comunicações por Computador · 2026/2027]
 ]
 #v(0.6em)
@@ -130,8 +131,11 @@
   implementa ao nível aplicacional a fiabilidade de que o UDP não dispõe. Distinguimos
   duas garantias de entrega, _at-least-once_ e _exactly-once_ no registo do recetor,
   que partilham o mesmo mecanismo de retransmissão e diferem numa única decisão do
-  recetor. Apresentamos a arquitetura, as decisões de desenho, a especificação dos
-  protocolos, uma execução simulada e os testes realizados.
+  recetor. Na quarta fase, três _brokers_ em linha trocam entre si as subscrições
+  (`ROUTE_ADD`/`ROUTE_DEL`, com _split horizon_ e sumarização) e só encaminham o que
+  alguém do outro lado pediu; medimos o custo por ligação contra o _flooding_.
+  Apresentamos a arquitetura, as decisões de desenho, a especificação dos
+  protocolos, execuções simuladas e os testes realizados.
 
   *Palavras-chave:* publicação/subscrição · UDP · fiabilidade aplicacional ·
   _selective repeat_ · _exactly-once_
@@ -152,9 +156,9 @@ O cerne do trabalho é que nem toda a informação tem o mesmo valor. Uma leitur
   tabela((auto, 1fr, 1fr),
     [*Fase*], [*Objetivo*], [*Estado*],
     [1. Contrato e primeira publicação], [Arranque pelo `run.sh`, SubControl, entrega ponta a ponta, registos], [Concluída e testada (@sec-testes)],
-    [2. Protocolos e fiabilidade sob perda], [`ACK`, retransmissão, temporizadores, expulsão], [Implementada e testada em _loopback_ com perdas simuladas (@sec-testes); faltam o CORE com `tc netem` e as capturas],
-    [3. Vários subscritores e G2], [Fan-out, filtros, cópia única, eliminação de duplicados], [Parcial: fan-out, seletividade e cópia única implementados; G2 por implementar],
-    [4. Vários brokers], [Subscrições temporizadas, entrega a dois saltos], [Especificada como proposta (@sec-brokers)],
+    [2. Protocolos e fiabilidade sob perda], [`ACK`, retransmissão, temporizadores, expulsão], [Implementada e testada em _loopback_ com perdas simuladas e no CORE, sem perda e com 10 % de perda em L1 (@sec-core)],
+    [3. Vários subscritores e G2], [Fan-out, filtros, cópia única, eliminação de duplicados], [Implementada e testada em _loopback_ com 20 % de perda (@sec-g2)],
+    [4. Vários brokers], [Subscrições temporizadas (`at`), entrega a dois saltos], [Implementada (propagação de subscrições e, para comparar, _flooding_) e testada em _loopback_ com três _brokers_ (@sec-res-brokers)],
   ),
   caption: [Estado de cada fase no momento deste relatório.],
 ) <tab-estado>
@@ -201,18 +205,20 @@ A @tab-estado-proc indica o que cada processo guarda. Todo o estado de entrega �
     [Broker], [Sessões ativas: `session_id` → papel, `id`, IP, porta UDP anunciada, socket TCP, tópicos registados (publicador) e contador de `seq` para esse cliente], [1],
     [], [Tabela de subscrições: filtro → {`session_id`: qos}], [1],
     [], [Por subscritor: janela, mapa `seq` → (datagrama, instante, tentativas), RTO estimado, instante do último `ACK`, fila limitada], [2],
-    [], [Tabela de duplicados por tópico (eliminação de repetições de publicadores em qos=2)], [3],
+    [], [Tabela de duplicados por publicador e por vizinho (eliminação de repetições em qos=2 antes do _fan-out_)], [3],
+    [], [Por vizinho: sessão SubControl, endereço de dados, emissor e recetor EventCast próprios, rotas aprendidas (filtro → qos), rotas anunciadas e contadores por ligação], [4],
     [Publicador], [Sockets TCP e UDP, `session_id`, porta de dados do _broker_, contador de `seq` do salto, contador de `message_id` por fluxo], [1],
     [], [Janela de envio e temporizadores de retransmissão até `drain`], [2],
     [Subscritor], [Sockets TCP e UDP, `session_id`, endereço do _broker_ (só aceita datagramas dele)], [1],
     [], [Tabela de duplicados por tópico (qos=2), números de sequência esperados para o `ACK`], [2--3],
+    [], [Lista das ações `at` por executar, ordenadas pelo instante], [4],
   ),
   caption: [Estado de cada processo e fase em que passa a existir.],
 ) <tab-estado-proc>
 
 == Modelo de execução
 
-Optámos por _threads_ com estado partilhado protegido por _locks_, por serem simples de raciocinar. O _broker_ tem a _thread_ principal a aceitar ligações TCP, uma _thread_ por cliente SubControl e uma _thread_ para o ciclo de receção UDP; a tabela de subscrições e o dicionário de sessões têm cada um o seu _lock_. O publicador tem uma _thread_ por fluxo `publish`, cada uma ao seu ritmo, a partilhar o socket UDP e um contador de `seq` seguro entre _threads_. O subscritor tem um único ciclo de receção com temporizador de 0,2 s, que serve também para verificar o fim de `duration`.
+Optámos por _threads_ com estado partilhado protegido por _locks_, por serem simples de raciocinar. O _broker_ tem a _thread_ principal a aceitar ligações TCP, uma _thread_ por cliente SubControl e uma _thread_ para o ciclo de receção UDP; a tabela de subscrições e o dicionário de sessões têm cada um o seu _lock_. O publicador tem uma _thread_ por fluxo `publish`, cada uma ao seu ritmo, a partilhar o socket UDP e um contador de `seq` seguro entre _threads_. O subscritor tem um único ciclo de receção com temporizador de 0,2 s, que serve também para verificar o fim de `duration` e para executar as ações `at` no instante devido (contado desde o arranque do processo). Na quarta fase o _broker_ tem ainda uma _thread_ por vizinho declarado em `peer`, que estabelece a sessão e depois lê o SubControl dessa ligação; os datagramas dos vizinhos chegam ao mesmo socket UDP e são distinguidos pelo endereço de origem e pelo `session_id`.
 
 == Organização do código
 
@@ -226,8 +232,10 @@ Optámos por _threads_ com estado partilhado protegido por _locks_, por serem si
     [`subcontrol/framing.py`], [Delimitação sobre a _stream_ TCP: leitura exata de N bytes],
     [`subcontrol/client.py`], [Lado cliente da sessão: ligação com tentativas, `HELLO`, pedidos, `BYE`],
     [`eventcast/header.py`], [Cabeçalhos `DATA` e `ACK`, validação, aritmética de `seq` com volta],
+    [`eventcast/reliability.py`, `dedup.py`], [Janela, RTO, retransmissão e expulsão (emissor); `ACK` com `sack` (recetor); tabela de duplicados (G2)],
     [`broker/subscriptions.py`], [Validação de tópicos e filtros; tabela de subscrições e correspondência],
-    [`broker/broker.py`], [Sessões, plano de controlo e entrega aos subscritores],
+    [`broker/routing.py`], [Fase 4: cobertura entre filtros, sumarização, interesse de um vizinho num tópico, diferença entre anúncios],
+    [`broker/broker.py`], [Sessões, plano de controlo, entrega aos subscritores e ligações aos vizinhos],
     [`publisher/`, `subscriber/`], [Os dois papéis de cliente],
   ),
   caption: [Módulos do código em `src/` e respetivas responsabilidades.],
@@ -293,6 +301,9 @@ A @tab-decisoes reúne as decisões principais, as alternativas que considerámo
     [Fiabilidade], [_Stop-and-wait_, _go-back-N_], [_Selective repeat_ com `ACK` cumulativo e bitmap: retransmite só o que se perdeu. _Stop-and-wait_ é o primeiro passo.],
     [Datagramas inválidos], [Responder com erro], [Descartar em silêncio e contar: o UDP não tem canal de erro e responder amplificaria tráfego forjado.],
     [Concorrência], [Ciclo de eventos], [_Threads_ com _locks_: mais simples de raciocinar e de depurar.],
+    [Encaminhamento entre _brokers_], [_Flooding_], [Propagação de subscrições: uma publicação só atravessa uma ligação se alguém do outro lado a pediu. O _flooding_ fica disponível (`BROKER_FORWARDING=flood`) só para medir a diferença.],
+    [Quem abre a sessão entre vizinhos], [Os dois lados], [O extremo com o menor (IP, porta de controlo) liga; o outro espera 3 s e só então liga também, como recurso. Uma segunda sessão para o mesmo vizinho é recusada: há sempre uma só ligação por par.],
+    [Rotas anunciadas], [Todos os filtros], [Sumarização: não se anuncia um filtro coberto por outro mais largo com qos igual ou maior, e envia-se só a diferença face ao último anúncio.],
   ),
   caption: [Decisões de desenho, alternativas e justificação.],
 ) <tab-decisoes>
@@ -342,7 +353,7 @@ O TCP entrega uma sequência de bytes e não de mensagens. Cada mensagem SubCont
 #figure(
   tabela((auto, auto, auto, 1fr),
     [*Tipo*], [*Cód.*], [*Sentido*], [*Corpo (campo: bytes)*],
-    [`HELLO`], [1], [cliente → broker], [`role`: 1 (1 = pub, 2 = sub, 3 = broker); `udp_port`: 2; `id_len`: 1; `id`: `id_len`],
+    [`HELLO`], [1], [cliente → broker], [`role`: 1 (1 = pub, 2 = sub, 3 = broker); `udp_port`: 2; `id_len`: 1; `id`: `id_len`; só com `role = 3`: `control_port`: 2 (identifica o vizinho)],
     [`HELLO_ACK`], [2], [broker → cliente], [`status`: 1; `session_id`: 4; `data_port`: 2],
     [`REGISTER`], [3], [pub → broker], [`req_id`: 2; `qos`: 1; `topic_len`: 1; `topic`],
     [`SUBSCRIBE`], [4], [sub → broker], [`req_id`: 2; `qos`: 1; `filter_len`: 1; `filter`],
@@ -350,8 +361,8 @@ O TCP entrega uma sequência de bytes e não de mensagens. Cada mensagem SubCont
     [`REQ_ACK`], [6], [broker → cliente], [`req_id`: 2; `status`: 1 (0 = ok, 1 = recusado)],
     [`BYE`], [7], [ambos], [`reason`: 1 (0 = normal, 1 = expulso)],
     [`BYE_ACK`], [8], [ambos], [vazio],
-    [`ROUTE_ADD`], [9], [broker ↔ broker], [Fase 4 (proposta): `filter_len`: 1; `filter`],
-    [`ROUTE_DEL`], [10], [broker ↔ broker], [Fase 4 (proposta): `filter_len`: 1; `filter`],
+    [`ROUTE_ADD`], [9], [broker ↔ broker], [`qos`: 1; `filter_len`: 1; `filter`. Sem `REQ_ACK`: o TCP já garante a entrega],
+    [`ROUTE_DEL`], [10], [broker ↔ broker], [`filter_len`: 1; `filter`],
   ),
   caption: [Mensagens do SubControl. Os corpos são validados: um corpo truncado, ou cujo texto não tem o tamanho anunciado, é erro de protocolo.],
 ) <tab-sc-msg>
@@ -360,7 +371,7 @@ O TCP entrega uma sequência de bytes e não de mensagens. Cada mensagem SubCont
 
 O cliente liga-se por TCP à `broker_control` (com tentativas durante 3 s, porque todos os processos arrancam ao mesmo tempo) e envia `HELLO` com o seu papel, a porta UDP onde recebe datagramas e o seu `id`. O _broker_ responde com `HELLO_ACK`, que traz o `session_id` (32 bits, aleatório e não nulo) e a `data_port` do plano de dados. O cliente só envia o primeiro datagrama EventCast depois de receber o `HELLO_ACK`. O endereço IP do cliente é o da ligação TCP; só a porta UDP viaja no `HELLO`. O _broker_ espera até 5 s pelo `HELLO` e fecha a ligação se a primeira mensagem for outra.
 
-Os pedidos `REGISTER`, `SUBSCRIBE` e `UNSUBSCRIBE` são confirmados por `REQ_ACK` com o mesmo `req_id`. Um pedido inválido (qos fora de 1 e 2, tópico que não tem três níveis, filtro com o carácter universal fora do fim) recebe `status = 1` e a sessão continua; uma mensagem que o papel não pode enviar (por exemplo, um publicador a subscrever) fecha a ligação. A terminação ordenada usa `BYE` e `BYE_ACK`. A expulsão de um subscritor que deixou de confirmar (@sec-fiabilidade) é feita com `BYE` (`reason = 1`), seguido do fecho do socket TCP e do descarte da fila desse subscritor. O mesmo mecanismo de sessão serve entre _brokers_, com `role = 3`.
+Os pedidos `REGISTER`, `SUBSCRIBE` e `UNSUBSCRIBE` são confirmados por `REQ_ACK` com o mesmo `req_id`. Um pedido inválido (qos fora de 1 e 2, tópico que não tem três níveis, filtro com o carácter universal fora do fim) recebe `status = 1` e a sessão continua; uma mensagem que o papel não pode enviar (por exemplo, um publicador a subscrever) fecha a ligação. A terminação ordenada usa `BYE` e `BYE_ACK`. A expulsão de um subscritor que deixou de confirmar (@sec-fiabilidade) é feita com `BYE` (`reason = 1`), seguido do fecho do socket TCP e do descarte da fila desse subscritor. O mesmo mecanismo de sessão serve entre _brokers_, com `role = 3` (@sec-brokers).
 
 == EventCast (plano de dados, UDP)
 
@@ -405,16 +416,19 @@ O `seq` tem 32 bits e dá a volta: o contador começa em 1 e, depois de $2^32 - 
 O mecanismo escolhido é _sliding window_ com _selective repeat_, de janela $W$ (valor inicial: 16). O emissor mantém, por destinatário, um mapa `seq` → (datagrama, instante de envio, tentativas). O recetor confirma com `ACK` cumulativo (`ack_seq`) mais o bitmap `sack` [3], pelo que o emissor retransmite apenas o que se perdeu e não tudo o que vinha a seguir. A mesma implementação serve de _stop-and-wait_ com $W = 1$; a janela altera-se com a variável de ambiente `EVENTCAST_WINDOW`, para comparar os dois modos. O bitmap `sack` descreve 32 números de sequência, pelo que $W ≤ 32$, e um `DATA` mais de 32 à frente do esperado é ignorado. O recetor envia sempre `ACK`, mesmo para um duplicado: um duplicado só existe se o `ACK` anterior se perdeu, e sem novo `ACK` o emissor retransmitiria indefinidamente.
 
 #figure(
-  tabela((auto, auto, 1fr, auto),
-    [*Temporizador*], [*Valor*], [*Quando expira*], [*Estado*],
-    [RTO], [200 ms inicial; depois adaptativo [2]], [Retransmite só esse `seq`, com o bit de retransmissão; RTO duplica até ao teto de 2 s], [Feito],
-    [`evict_after`], [da configuração], [O _broker_ expulsa o subscritor: `BYE`, fecha o TCP, descarta a fila], [Feito],
-    [_Tick_ do _broker_], [50 ms (inicial)], [Verifica RTOs e prazos de expulsão], [Feito],
-    [Ligação TCP do cliente], [3 s], [O cliente desiste do `connect`], [Feito],
-    [Resposta a um pedido], [3 s], [O cliente desiste do pedido SubControl], [Feito],
-    [`HELLO` no _broker_], [5 s], [O _broker_ fecha a ligação sem `HELLO`], [Feito],
+  tabela((3cm, 3cm, 1fr),
+    [*Temporizador*], [*Valor*], [*Quando expira*],
+    [RTO], [200 ms inicial; depois adaptativo [2], entre 50 ms e 2 s], [Retransmite só esse `seq`, com o bit de retransmissão; o RTO duplica (_backoff_) até ao teto de 2 s],
+    [`evict_after`], [da configuração], [O _broker_ expulsa o subscritor: `BYE`, fecha o TCP, descarta a fila. Não se aplica a vizinhos],
+    [_Tick_ do _broker_], [50 ms], [Verifica RTOs e prazos de expulsão],
+    [Ligação TCP do cliente], [3 s], [O cliente desiste do `connect`],
+    [Resposta a um pedido], [3 s], [O cliente desiste do pedido SubControl],
+    [`HELLO` no _broker_], [5 s], [O _broker_ fecha a ligação sem `HELLO`],
+    [Espera pelo vizinho], [3 s], [O _broker_ com o maior (IP, porta) deixa de esperar e liga ele próprio],
+    [Nova tentativa a um vizinho], [0,5 s], [Volta a tentar o `connect` ao vizinho, até ao fim de `duration`],
+    [`HELLO_ACK` do vizinho], [3 s], [Fecha a tentativa e recomeça],
   ),
-  caption: [Temporizadores e comportamento à expiração. O RTO inicial, o teto e o _tick_ são valores iniciais, por confirmar com `tc netem`.],
+  caption: [Temporizadores e comportamento à expiração. No CORE as retransmissões saíram cerca de 50 ms depois do original (@sec-core), que é o mínimo do estimador.],
 ) <tab-timers>
 
 O RTO adaptativo segue a estimativa de RTT suavizado e variância usada no TCP [2], sem medir o RTT em retransmissões. Para a expulsão, o _broker_ guarda por subscritor o instante do último `ACK` e o instante em que passou a haver algo pendente, e expulsa quando o intervalo desde o maior dos dois atinge `evict_after`: nem antes (perder-se-ia um subscritor vivo) nem muito depois (acumular-se-iam filas para subscritores que já não existem). A verificação corre no ciclo de 50 ms do _broker_; nos testes, com `evict_after = 2`, a expulsão ocorreu entre 2,0 e 2,5 s depois do último `ACK`.
@@ -427,7 +441,7 @@ A retransmissão é a mesma nos dois níveis; a diferença está na decisão do 
   align(left)[
     ```
     ao receber DATA:
-        enviar ACK                         # sempre, mesmo para duplicados
+        enviar ACK              # sempre, mesmo a duplicados
         se qos == 2 e (topic, message_id) já visto:
             descartar
         senão:
@@ -440,7 +454,7 @@ A retransmissão é a mesma nos dois níveis; a diferença está na decisão do 
   supplement: [Algoritmo],
 ) <alg-recetor>
 
-A chave de duplicados é `(topic, message_id)`, única porque dois publicadores nunca partilham um tópico. Como o `message_id` é um contador por tópico, guarda-se por tópico um piso (todos os identificadores até esse valor foram vistos) e o conjunto dos que o ultrapassam, o que limita a memória. Em G2 o _broker_ também eliminará as retransmissões do publicador antes do _fan-out_, para poupar rede (por implementar: hoje reencaminha tudo o que chega, o que em G1 é admissível); o subscritor mantém a sua própria tabela, porque as retransmissões do _broker_ geram duplicados. A garantia de uma entrega é a mais fraca entre a do fluxo e a da subscrição: quem publica decide quanto vale o que publica.
+A chave de duplicados é `(topic, message_id)`, única porque dois publicadores nunca partilham um tópico. Como o `message_id` é um contador por tópico, guarda-se por tópico um piso (todos os identificadores até esse valor foram vistos) e o conjunto dos que o ultrapassam, o que limita a memória. Em G2 o _broker_ também elimina as retransmissões do publicador antes do _fan-out_, com uma tabela igual por sessão de publicador (e, na quarta fase, por vizinho): uma publicação repetida é confirmada mas não volta a ser entregue nem encaminhada, o que poupa rede em todos os saltos seguintes. Em G1 o _broker_ não guarda este estado e reencaminha tudo o que chega. O subscritor mantém a sua própria tabela, porque as retransmissões do _broker_ também geram duplicados. A garantia de uma entrega é a mais fraca entre a do fluxo e a da subscrição: quem publica decide quanto vale o que publica.
 
 == Fan-out e correspondência de filtros
 
@@ -450,10 +464,15 @@ Por subscritor, o _broker_ mantém estado independente (janela, mapa de pendente
 
 == Brokers vizinhos (quarta fase) <sec-brokers>
 
-#todo[Secção por rever depois de decidir entre _flooding_ e propagação de subscrições. O que se segue é a proposta de partida.]
+*Sessão entre vizinhos.* Cada _broker_ conhece os vizinhos pelas chaves `peer` (endereço de controlo). Para que exista uma só sessão por par, liga o extremo com o menor par (IP, porta de controlo); o outro espera até 3 s e, se a sessão não aparecer (por exemplo, porque o vizinho arrancou mais tarde), liga ele próprio. A sessão é a do SubControl: `HELLO` com `role = 3`, a porta de dados do emissor em `udp_port` e a sua porta de controlo no campo extra `control_port`, que permite ao outro lado reconhecê-lo como o vizinho declarado; o `HELLO_ACK` devolve o `session_id` e a `data_port`. O mesmo `session_id` serve os dois sentidos da ligação. Uma segunda sessão para um vizinho já ligado é recusada com `status = 1`. A ligação TCP sai do endereço `bind` do _broker_, para que o vizinho veja o IP certo.
 
-Dois _brokers_ vizinhos estabelecem sessão SubControl (`HELLO` com `role = 3`) e trocam a porta de dados. As publicações seguem em `DATA` com o bit de encaminhamento e o `message_id` inalterado, com um `seq` novo por salto. Com _flooding_, cada _broker_ reenvia a todos os vizinhos exceto aquele de onde veio (_split horizon_); sem esta exceção, dois vizinhos devolver-se-iam cada publicação indefinidamente. Com propagação de subscrições, os _brokers_ trocam `ROUTE_ADD` e `ROUTE_DEL`, mantêm uma tabela prefixo → vizinho e, quando uma sessão se estabelece, cada lado envia os filtros que já tem, para apanhar subscrições feitas antes ou depois do arranque. O flooding desloca custo para o plano de dados (uma publicação que ninguém subscreve atravessa a linha inteira); a propagação desloca-o para o plano de controlo. O custo de cada abordagem mede-se em datagramas por publicação e em pacotes de controlo em cada ligação entre _brokers_.
+*Plano de dados.* Uma publicação segue entre vizinhos num `DATA` com o bit de encaminhamento (`flags` bit 3), o `session_id` da ligação, um `seq` novo desse salto e o `message_id` inalterado. Cada ligação tem o seu emissor e recetor EventCast (janela, `sack`, RTO), os mesmos dos clientes: a fiabilidade é salto a salto. Um vizinho que não confirma não é expulso (é infraestrutura, não um cliente); as retransmissões seguem com _backoff_ até 2 s e a fila é limitada. Em G2, cada ligação tem também a sua tabela de duplicados, para que uma retransmissão de um vizinho não seja entregue nem reencaminhada duas vezes.
 
+*Propagação de subscrições.* Cada _broker_ guarda, por vizinho, as rotas que este lhe anunciou (filtro → qos) e as que já lhe anunciou. O que anuncia a um vizinho é a união dos seus filtros locais com as rotas aprendidas dos *outros* vizinhos (_split horizon_: nunca se devolve uma rota a quem a anunciou), sumarizada: um filtro coberto por outro mais largo com qos igual ou maior é omitido (por exemplo, `north/station7/humidity` qos 1 sob `north/*` qos 1). Sempre que uma subscrição local, uma rota aprendida ou uma ligação muda, recalcula-se esse conjunto e envia-se só a diferença: `ROUTE_ADD` para o que é novo ou mudou de qos, `ROUTE_DEL` para o que deixou de ser preciso. Quando uma sessão entre vizinhos se estabelece, cada lado anuncia tudo o que já tem, o que cobre subscrições feitas antes do arranque do vizinho; uma subscrição feita durante a execução (`at`) propaga-se ao longo da linha da mesma maneira (@fig-seq3). Os anúncios não são confirmados: viajam sobre TCP, que os entrega por ordem e sem perda.
+
+*Encaminhamento.* Ao receber uma publicação (de um publicador ou de um vizinho), o _broker_ entrega-a aos subscritores locais e envia-a a cada vizinho, exceto aquele de onde veio, cujas rotas correspondam ao tópico; a consulta é a mesma das subscrições locais (três chaves por tópico). O qos do salto é o mínimo entre o do fluxo e o da rota, e a garantia final de cada subscritor é o mínimo com o da sua própria subscrição. Com _flooding_ (`BROKER_FORWARDING=flood`, só para medir), não há anúncios: cada publicação vai a todos os vizinhos exceto o de origem. Numa linha de _brokers_ o _split horizon_ basta para não haver ciclos; numa topologia com ciclos seria preciso também eliminar duplicados pelo `message_id` em G1, o que não fizemos porque o enunciado fixa a linha.
+
+*Custo e medição.* A propagação desloca custo para o plano de controlo (uns poucos `ROUTE_ADD`/`ROUTE_DEL` por alteração de subscrição); o _flooding_ desloca-o para o plano de dados (uma publicação que ninguém pediu atravessa a linha inteira). O mínimo necessário numa ligação é um datagrama por publicação com algum interessado do outro lado, mais as retransmissões que a perda exigir. No fim de `duration`, cada _broker_ escreve no `stderr`, por ligação, as mensagens de controlo e de rotas enviadas e recebidas e os datagramas de dados enviados, retransmitidos e recebidos (o _broker_ não escreve registo de entregas); a captura em cada ligação confirma os mesmos números.
 
 // ===== simulacao =====
 = Execuções simuladas (_dry run_) <sec-sim>
@@ -511,6 +530,36 @@ A @fig-seq2 mostra o comportamento especificado para um fluxo com `qos = 2` e um
 Repare-se em como o `seq` é numerado por salto: a publicação com `mid` 3 chega ao subscritor com `seq` 2 e a de `mid` 2, que se atrasou, com `seq` 3. A ordem de chegada não é a da publicação, e não tentamos preservá-la: nem G1 nem G2 dizem nada sobre ordem.
 
 
+== Subscrição temporizada a dois saltos (fase 4)
+
+A @fig-seq3 mostra a quarta fase na topologia do CORE, com os três _brokers_ em linha. As sessões entre vizinhos abrem-se pela regra do menor endereço (broker1 liga a broker2, broker2 a broker3), cada uma com o seu `session_id` (`L12`, `L23`). Aos 6 s, a ação `at` do sub1 subscreve `north/station7/*` com qos 2; o broker3 confirma, e o `ROUTE_ADD` atravessa a linha até ao broker1. Só a partir daí a publicação seguinte de pub1 (`mid` 41) sai do broker1: em cada salto leva um `seq` desse salto e o bit de encaminhamento (`fwd`), e chega a sub1 com o mesmo `mid`. Cada salto confirma com o seu `ACK`; mostram-se só os do primeiro e do último.
+
+#figure(
+  seqdiag(
+    ([sub1], [broker3], [broker2], [broker1], [pub1]),
+    (
+      (a: 3, b: 2, label: [`HELLO` role=3 \ udp=7311 cp=7310]),
+      (a: 2, b: 3, label: [`HELLO_ACK` \ sid=L12 dport=7311]),
+      (a: 2, b: 1, label: [`HELLO` role=3 \ udp=7311 cp=7310]),
+      (a: 1, b: 2, label: [`HELLO_ACK` \ sid=L23 dport=7311]),
+      (a: 0, b: 1, label: [`SUBSCRIBE` qos=2 (6 s) \ `north/station7/*`]),
+      (a: 1, b: 0, label: [`REQ_ACK` \ status=0]),
+      (a: 1, b: 2, label: [`ROUTE_ADD` qos=2 \ `north/station7/*`]),
+      (a: 2, b: 3, label: [`ROUTE_ADD` qos=2 \ `north/station7/*`]),
+      (a: 4, b: 3, udp: true, label: [`DATA` sid=pub1 q=2 \ seq=41 mid=41]),
+      (a: 3, b: 4, udp: true, label: [`ACK` ack=42 \ sack=0]),
+      (a: 3, b: 2, udp: true, label: [`DATA` fwd q=2 \ sid=L12 seq=1 mid=41]),
+      (a: 2, b: 1, udp: true, label: [`DATA` fwd q=2 \ sid=L23 seq=1 mid=41]),
+      (a: 1, b: 0, udp: true, label: [`DATA` sid=sub1 q=2 \ seq=1 mid=41]),
+      (a: 0, b: 1, udp: true, label: [`ACK` ack=2 \ sack=0]),
+    ),
+    fs: 5.6pt,
+  ),
+  kind: image, supplement: [Figura],
+  caption: [Execução simulada da fase 4: sessões entre vizinhos, subscrição temporizada (`at`) propagada por `ROUTE_ADD` e entrega a dois saltos. `L12`, `L23`, `pub1` e `sub1` abreviam os `session_id` de 32 bits.],
+) <fig-seq3>
+
+
 // ===== testes =====
 = Testes e resultados <sec-testes>
 
@@ -521,15 +570,18 @@ Todos os testes correm a partir de qualquer diretoria e não dependem do CORE. O
 #figure(
   tabela((auto, 1fr, auto, auto),
     [*Ficheiro*], [*O que verifica*], [*Casos*], [*Resultado*],
-    [`test_subcontrol`], [Cabeçalho e corpos (ida e volta, bytes exatos, corpo truncado, tipo desconhecido, `length` excessivo); delimitação com uma mensagem entregue byte a byte, duas mensagens num só envio e fim da ligação a meio de uma mensagem], [14], [OK],
-    [`test_eventcast`], [`DATA` e `ACK` (ida e volta, bytes exatos); truncagem em vários pontos, tamanho incoerente, qos inválido, tipo desconhecido; comparação de `seq` com volta], [12], [OK],
-    [`test_filtros`], [Validação de tópicos e filtros; as 3 chaves possíveis; seletividade; cópia única com filtros sobrepostos; qos mais forte; remoção], [7], [OK],
-    [`test_sessao`], [_Broker_ real: `HELLO` devolve a `data_port`; sessões distintas; `REGISTER`, `SUBSCRIBE`, `UNSUBSCRIBE`; qos inválido recusado; papel errado e primeira mensagem que não é `HELLO` fecham a ligação; `BYE` ordenado; publicador e subscritor pelo ponto de entrada], [9], [OK],
+    [`test_subcontrol`], [Cabeçalho e corpos (ida e volta, bytes exatos, corpo truncado, tipo desconhecido, `length` excessivo); delimitação com uma mensagem entregue byte a byte, duas mensagens num só envio e fim da ligação a meio de uma mensagem], [15], [OK],
+    [`test_eventcast`], [`DATA` e `ACK` (ida e volta, bytes exatos); truncagem em vários pontos, tamanho incoerente, qos inválido, tipo desconhecido; comparação de `seq` com volta], [13], [OK],
+    [`test_filtro`], [Validação de tópicos e filtros; as 3 chaves possíveis; seletividade; cópia única com filtros sobrepostos; qos mais forte; vários publicadores; remoção], [8], [OK],
+    [`test_sessao`], [_Broker_ real: `HELLO` devolve a `data_port`; sessões distintas; `REGISTER`, `SUBSCRIBE`, `UNSUBSCRIBE`; qos inválido recusado; papel errado e primeira mensagem que não é `HELLO` fecham a ligação; `BYE` ordenado; cabeçalho inválido; publicador e subscritor pelo ponto de entrada; dois publicadores], [10], [OK],
     [`test_entrega`], [Entrega ponta a ponta com vários subscritores (@tab-entrega)], [1], [OK],
-    [`test_fiabilidade`], [Com relógio simulado: _stop-and-wait_ e janela; retransmissão só do que se perdeu, marcada como tal; _backoff_ até ao teto; RTO adaptativo e regra de Karn; critério de expulsão; recetor com `sack`, duplicados, fora da janela e volta do `seq`; emissor e recetor sobre um canal com 30 e 50 % de perda], [23], [OK],
+    [`test_fiabilidade`], [Com relógio simulado: _stop-and-wait_ e janela; retransmissão só do que se perdeu, marcada como tal; _backoff_ até ao teto; RTO adaptativo e regra de Karn; critério de expulsão; recetor com `sack`, duplicados, fora da janela e volta do `seq`; emissor e recetor sobre um canal com 30 e 50 % de perda; `message_id` repetido entre publicadores], [24], [OK],
     [`test_perdas`], [Processos reais com perdas simuladas, em janela 16 e em _stop-and-wait_; subscritor parado menos e mais do que `evict_after`; independência entre subscritores], [4], [OK],
+    [`test_g2`], [Processos reais com 20 % de perda: subscritor G2 sem repetições, G1 com repetições, qos da entrega = mínimo, filtros sobrepostos com qos diferentes (@sec-g2)], [1], [OK],
+    [`test_routing`], [`HELLO` de _broker_ com `control_port` (e truncado); `ROUTE_ADD`/`ROUTE_DEL`; cobertura, sumarização, interesse com o qos mais forte, diferença entre anúncios], [9], [OK],
+    [`test_brokers`], [Três _brokers_ em linha: entrega a dois saltos, `at` (subscrever e cancelar), tópico sem interessados que não sai de b1, o mesmo com 15 % de perda, e _flooding_ mais caro (@sec-res-brokers)], [3], [OK],
   ),
-  caption: [Testes automáticos (70 casos no total) e resultados.],
+  caption: [Testes automáticos (88 casos no total) e resultados.],
 ) <tab-testes>
 
 == Entrega ponta a ponta
@@ -561,74 +613,117 @@ Com um publicador (100 publicações a 50 por segundo, `qos = 1`), um _broker_ e
     [1], [15 %], [100], [148], [48], [16,55], [41], [48],
     [16], [15 %], [100], [102], [2], [2,11], [18], [12],
   ),
-  caption: [Entrega de 100 publicações com `qos = 1`: _stop-and-wait_ contra janela 16. Uma execução por linha, com semente fixa; os valores são indicativos e devem ser repetidos no CORE com `tc netem`.],
+  caption: [Entrega de 100 publicações com `qos = 1`: _stop-and-wait_ contra janela 16, em _loopback_. Uma execução por linha, com semente fixa; os valores são indicativos. A verificação na topologia real está na @sec-core.],
 ) <tab-medicao>
 
-Em todas as execuções com perda os subscritores G1 registaram repetições, como se espera: uma publicação retransmitida fica registada tantas vezes quantas chegar. Parte das repetições vem do _broker_, que nesta fase reencaminha também as retransmissões do publicador (@sec-garantias).
+Em todas as execuções com perda os subscritores G1 registaram repetições, como se espera: uma publicação retransmitida fica registada tantas vezes quantas chegar. Com `qos = 1` parte das repetições vem do _broker_, que em G1 reencaminha também as retransmissões do publicador (@sec-garantias).
 
 *Subscritor que deixa de responder.* Com `SIGSTOP` durante 2 s e `evict_after = 5`, o subscritor mantém a sessão e acaba por receber todas as publicações. Com `SIGSTOP` durante 7 s e `evict_after = 2`, o _broker_ expulsa-o ao fim de 2,0 a 2,5 s sem confirmações, e nenhuma publicação posterior lhe é entregue; um segundo subscritor, em paralelo, recebe as 150 publicações com atraso inferior a 1 s, o que mostra a independência das entregas.
 
-== Testes no CORE: procedimento <sec-core>
+== G1 e G2 com vários subscritores (_loopback_, 20 % de perda) <sec-g2>
 
-Os testes seguintes correm na topologia da @fig-topo, construída no CORE, com o encaminhamento OSPF dos _routers_. Cada processo é lançado num terminal do nó respetivo, com as configurações de `core/configs/` (@tab-core-nos) e o registo em `/tmp/tp2/`. As perdas aplicam-se na ligação L1, por onde passam todas as publicações nas três primeiras fases, com a opção _Loss_ da ligação no CORE ou com `tc netem` nas duas extremidades; as capturas fazem-se com `tcpdump` na interface de L1 do _router_ r2. Os passos detalhados estão em `core/LEIAME.md`.
-
-#figure(
-  tabela((auto, auto, auto, 1fr),
-    [*Nó*], [*Endereço*], [*Papel*], [*Configuração*],
-    [broker1], [10.0.3.20], [_broker_], [`bind = 10.0.3.20`, portas 7310 e 7311, `evict_after = 5`],
-    [pub1], [10.0.1.10], [publicador], [400 publicações de temperatura a 20 por segundo e 100 de humidade a 10 por segundo, `qos = 1`; `start_after = 3`, `drain = 20`],
-    [sub1], [10.0.2.31], [subscritor], [`north/station7/*`],
-    [sub2], [10.0.2.32], [subscritor], [`north/station7/*` e `north/station7/temperature` (filtros sobrepostos)],
-    [sub3], [10.0.2.33], [subscritor], [`south/*` (nada é publicado neste prefixo)],
-  ),
-  caption: [Nós e configurações usados nos testes no CORE.],
-) <tab-core-nos>
-
-*O que se mede.* Para cada subscritor, a ferramenta `core/analisar_logs.py` compara o seu registo com o do publicador, dentro dos filtros pedidos, e devolve as publicações _publicadas_, as _entregues_ (distintas), as _em falta_, as _repetidas_ (registos a mais), a latência até à primeira entrega e o tempo até à entrega completa. Na captura contam-se os datagramas com filtros de `tcpdump` sobre o cabeçalho: `udp[8] == 1` seleciona os `DATA`, `udp[9] & 4 != 0` os que têm o bit de retransmissão, e `src port 7311 and dst host <subscritor>` os que o _broker_ envia a cada subscritor.
+Um publicador envia 150 publicações de humidade com `qos = 2` e 150 de temperatura com `qos = 1`, ambas a 50 por segundo, a um _broker_ com quatro subscritores, com 20 % de perda simulada em todos os datagramas que cada processo envia (@tab-g2). O subscritor `sub_min` pede humidade com `qos = 1`: recebe-a em G1, porque a garantia é o mínimo entre o fluxo e a subscrição. O `sub_sob` tem filtros sobrepostos com qos diferentes (`north/station7/*` qos 1 e `north/station7/humidity` qos 2): recebe uma só cópia de cada publicação, a de humidade com o qos mais forte.
 
 #figure(
-  tabela((1.8cm, 3.6cm, 3.2cm, 1fr),
-    [*Teste*], [*Condições e carga*], [*Como se mede*], [*Observação esperada*],
-    [T1. Sem perdas], [Carga da @tab-core-nos, sem `netem`], [`analisar_logs.py` por subscritor; captura em L1], [Entrega completa e sem repetidas; o _handshake_ TCP e o `HELLO_ACK` precedem o 1.º datagrama UDP; mesmo número de `DATA` para sub1 e sub2 (cópia única); nenhum para sub3],
-    [T2. G1 com 10 % de perda], [Como T1, com 10 % de perda em L1], [`analisar_logs.py`; `DATA` com o bit de retransmissão na captura], [Entrega completa, com repetidas; só se retransmitem os `seq` perdidos],
-    [T3. G1 com 20 % de perda], [Como T2, com 20 %], [Idem], [Entrega completa; o tempo até à entrega completa aumenta],
-    [T4. _Stop-and-wait_], [T2 com `EVENTCAST_WINDOW=1` nos três tipos de processo], [Tempo até à entrega completa, contra a janela de 16], [Mais lento do que a janela de 16 sob a mesma perda],
-    [T5. Parado menos de `evict_after`], [`SIGSTOP` ao grupo de processos de sub1 durante 3 s, depois `SIGCONT`], [`analisar_logs.py` de sub1; saída do _broker_], [sub1 recebe tudo; o _broker_ não expulsa],
-    [T6. Parado mais de `evict_after`], [Como T5, durante 12 s], [Linha `expulsa` do _broker_; `analisar_logs.py` de sub1 e sub2], [Expulsão entre 5,0 e 5,5 s sem confirmar; sub2 completo e sem atraso; sub1 sem o que foi publicado depois],
-    [T7. Seletividade], [T1], [`tcpdump` com `dst host 10.0.2.33`], [Nenhum datagrama para sub3],
-    [T8. Rajada], [1000 publicações a 500 por segundo, com 10 % de perda], [`analisar_logs.py`], [Chegam todas],
+  tabela((auto, 1fr, auto, auto, auto, auto),
+    [*Subscritor*], [*Filtros (qos)*], [*Garantia*], [*Distintas*], [*Registos*], [*Repetidas*],
+    [`sub_g2`], [humidade (2)], [G2], [150], [150], [0],
+    [`sub_g1`], [temperatura (1)], [G1], [150], [158], [8],
+    [`sub_min`], [humidade (1)], [G1 (mínimo)], [150], [157], [7],
+    [`sub_sob`], [`north/station7/*` (1) e humidade (2)], [G2 hum., G1 temp.], [300], [310], [0 hum., 10 temp.],
   ),
-  caption: [Procedimento dos testes no CORE: condições, medição e observação esperada.],
-) <tab-plano>
+  caption: [Entrega com 20 % de perda (semente fixa, uma execução); humidade e temperatura são os tópicos `north/station7/humidity` e `north/station7/temperature`. Sem perda, os quatro registam exatamente as publicações pedidas, sem repetidas.],
+) <tab-g2>
 
-#todo[Executar T1 a T8 no CORE e preencher a @tab-resultados com os valores medidos, acrescentando por teste a captura relevante (por exemplo, a sessão TCP antes dos dados em T1 e a retransmissão seletiva em T2) e a análise do que se observou. Os resultados que já temos, em _loopback_ com perdas simuladas, estão na @sec-perdas.]
+Com perda, todos os subscritores recebem todas as publicações pedidas. Os que estão em G2 nunca registam uma repetição, apesar de o _broker_ ter feito 226 retransmissões no conjunto dos subscritores; os que estão em G1 registam-nas, como devem, e a prova de que não eliminam duplicados é precisamente que elas aparecem. O _broker_ eliminou ainda 3 retransmissões do publicador em `qos = 2`, que não chegaram a gerar datagramas para os subscritores. O mesmo cenário corre como teste automático (`test_g2`).
+
+== Três _brokers_ em linha (_loopback_) <sec-res-brokers>
+
+Três _brokers_ em linha, b1 — b2 — b3. O publicador liga-se a b1 e publica 80 temperaturas (`qos = 1`) e 80 humidades (`qos = 2`) a 10 por segundo, e 40 publicações de `east/station1/pm25`, que ninguém subscreve. Em b3, `sub1` subscreve `north/station7/*` (qos 1) e `north/station7/humidity` (qos 2), e `late` não subscreve nada no arranque mas tem `at = 6 subscribe=north/station7/temperature qos=1`; em b2, `unsub` subscreve a temperatura e tem `at = 6 unsubscribe=...`. A @tab-brokers dá, por ligação, o que cada modo custou, lido nos contadores que cada _broker_ escreve no fim.
 
 #figure(
   tabela((auto, auto, auto, auto, auto, auto),
-    [*Teste*], [*Publicadas*], [*Entregues*], [*Repetidas*], [*Tempo (s)*], [*Retransmissões (captura)*],
-    [T1], [por medir], [], [], [], [],
-    [T2], [por medir], [], [], [], [],
-    [T3], [por medir], [], [], [], [],
-    [T4], [por medir], [], [], [], [],
-    [T5], [por medir], [], [], [], [],
-    [T6], [por medir], [], [], [], [],
-    [T8], [por medir], [], [], [], [],
+    [*Modo*], [*Perda*], [*Ligação*], [*`DATA` (originais)*], [*Retransmissões*], [*Rotas (→ / ←)*],
+    [Propagação], [0 %], [b1 → b2], [160], [0], [0 / 8],
+    [], [], [b2 → b3], [160], [0], [2 / 6],
+    [_Flooding_], [0 %], [b1 → b2], [200], [0], [0 / 0],
+    [], [], [b2 → b3], [200], [0], [0 / 0],
+    [Propagação], [15 %], [b1 → b2], [162], [39], [0 / 6],
+    [], [], [b2 → b3], [165], [45], [2 / 6],
+    [_Flooding_], [15 %], [b1 → b2], [206], [48], [0 / 0],
+    [], [], [b2 → b3], [211], [39], [0 / 0],
   ),
-  caption: [Resultados dos testes no CORE, por preencher.],
-) <tab-resultados>
+  caption: [Custo por ligação entre _brokers_. Rotas: mensagens `ROUTE_ADD`/`ROUTE_DEL` em cada sentido. Com 200 publicações das quais 160 têm interessados em b3. O mínimo necessário é 160 `DATA` em cada ligação. Uma execução por linha, com semente fixa.],
+) <tab-brokers>
+
+Com propagação de subscrições cada ligação leva exatamente o mínimo, 160 datagramas: as 40 publicações sem interessados não saem de b1. Com _flooding_ levam 200, ou seja 25 % a mais, e o excesso cresce com a proporção de tópicos que ninguém subscreve e com o comprimento da linha. Em troca, a propagação gastou entre 6 e 8 mensagens `ROUTE_ADD`/`ROUTE_DEL` por ligação, quase todas no arranque, à medida que as sessões e as subscrições aparecem (um filtro anunciado e depois coberto por `north/station7/*` é substituído) e aos 6 s, com o `at`; são mensagens TCP de poucos bytes, e o seu número depende das alterações de subscrição, não do número de publicações. Com 15 % de perda, os originais passam ligeiramente de 160 porque, em G1, o _broker_ reencaminha também as retransmissões do publicador cujo original chegou; em G2 isso não acontece (@sec-garantias).
+
+Em todas as execuções `sub1`, a dois saltos, recebeu as 160 publicações, sem repetições de humidade (G2) mesmo com perda e com repetições de temperatura (G1, 9 a 14). O `late` recebeu as temperaturas com `message_id` 31 a 80: as publicações começam aos 3 s, a 10 por segundo, e a subscrição aos 6 s atravessou b3 e b2 antes de a 31.ª sair de b1. O `unsub` recebeu as de 1 a 30 e mais nenhuma. Os três cenários correm como teste automático (`test_brokers`).
+
+== Testes no CORE (topologia real) <sec-core>
+
+Repetimos a entrega ponta a ponta na topologia da @fig-topo, construída no CORE com os endereços das Tabelas 2 e 3 do enunciado e apenas os nós de que a fase 2 precisa: pub1, sub1 a sub3 e broker1. Depois de o OSPF convergir, confirmámos com `ping` e `traceroute` que as LAN se alcançam. Os três papéis arrancam pelo `run.sh`, com caminhos absolutos e a partir de uma diretoria que não é a do código. O _broker_ escuta em 10.0.3.20 (controlo 7310, dados 7311) com `duration = 90` e `evict_after = 5`; o publicador espera `start_after = 2` s e publica `north/station7/temperature` com `qos = 1`, 200 publicações a 10 por segundo, com `drain = 10`; o subscritor tem `duration = 45` e subscreve o mesmo tópico com `qos = 1`. Cada publicação segue de pub1 a r1, por L1 até r2 e ao _broker_, e volta pelo mesmo caminho até sub1. Fizemos duas execuções: sem perda e com 10 % de perda configurada na ligação L1 do CORE (@tab-core).
+
+#figure(
+  tabela((auto, auto, auto, auto, auto, auto),
+    [*Condição*], [*Distintas*], [*Registos*], [*Publicações repetidas*], [*Duração (s)*], [*Retx broker → sub1*],
+    [Sem perda], [200], [200], [0], [≈ 20], [n/d],
+    [10 % de perda em L1], [200], [228], [25], [19,95], [37],
+  ),
+  caption: [Entrega de 200 publicações com `qos = 1` no CORE. A duração é o intervalo entre a primeira e a última linha do registo de sub1; as retransmissões contam-se na captura feita no _broker_ (`flags` com o bit de retransmissão).],
+) <tab-core>
+
+Nas duas execuções o registo de sub1 contém as 200 publicações de pub1, com o formato e o relógio pedidos (a diferença entre os dois ficheiros, ordenados por tópico e `message_id`, é vazia). Sem perda não há repetições. Com 10 % de perda continuam a chegar todas, e o registo tem 28 linhas a mais, que correspondem a 25 publicações registadas mais do que uma vez (algumas chegaram três vezes): é a semântica de G1, em que uma retransmissão cujo original também chegou fica registada duas vezes. A captura mostra 37 retransmissões do _broker_ para sub1, mais do que as repetições registadas. A diferença é esperada: uma retransmissão cujo original se perdeu entrega a publicação pela primeira vez e não gera repetição, e uma retransmissão pode, ela própria, perder-se. O tempo total (19,95 s) é praticamente o de uma execução sem perda, porque com a janela de 16 e o `sack` as perdas são cobertas sem atrasar as publicações seguintes.
+
+A @tab-captura mostra um excerto da captura feita no _broker_ (interface do lado de L1), filtrada para os datagramas do _broker_ para sub1. O `flags` 01 é um `DATA` com `qos = 1`; o 05 é o mesmo com o bit de retransmissão. Tanto o `seq` 2 como o 9 foram retransmitidos cerca de 50 ms depois do original, e o datagrama que se segue a cada retransmissão é um `seq` novo (3 e 10): o _broker_ retransmite só o que não foi confirmado, e não repete o que vinha a seguir.
+
+#figure(
+  tabela((auto, auto, auto, auto, 1fr),
+    [*Trama*], [*t (s)*], [*flags*], [*seq*], [*Leitura*],
+    [7], [0,101], [01], [2], [`DATA` original],
+    [8], [0,152], [05], [2], [Retransmissão, 51 ms depois],
+    [12], [0,153], [01], [3], [Segue um `seq` novo],
+    [36], [0,702], [01], [9], [`DATA` original],
+    [37], [0,752], [05], [9], [Retransmissão, 50 ms depois],
+    [41], [0,801], [01], [10], [Segue um `seq` novo],
+  ),
+  caption: [Excerto da captura no _broker_ com 10 % de perda em L1: datagramas do _broker_ para sub1.],
+) <tab-captura>
+
+*Valor do RTO.* As retransmissões saem 50 ms depois do original, e não aos 200 ms do valor inicial: no CORE o RTT medido pelo estimador é muito pequeno, e o RTO desce até ao seu mínimo (50 ms). Este valor coincide com o período do _tick_ do _broker_, pelo que 50 ms é também a granularidade com que uma expiração é detetada.
+
+*Limite desta captura.* Com 10 publicações por segundo, o intervalo entre publicações (100 ms) é maior do que o RTO, pelo que entre um `seq` e a sua retransmissão não há outros `seq` em trânsito. A captura mostra que a retransmissão é seletiva no sentido em que o _broker_ não repete o que já enviou, mas não é a demonstração mais forte (uma perda com vários datagramas depois dela já enviados), que exige uma carga maior.
+
+== Estado dos testes na topologia real <sec-core-plano>
+
+A @tab-plano resume, para cada observação que o enunciado pede, onde já foi feita e o que falta repetir no CORE. As configurações da quarta fase (três _brokers_ em 10.0.3.20, 10.0.4.20 e 10.0.5.20, ligados por `peer`) e os passos estão em `core/`.
+
+#figure(
+  tabela((3.1cm, 1fr, 3.4cm),
+    [*Teste*], [*Condições e o que se observa*], [*Estado*],
+    [Sessão antes dos dados], [Captura em L1: _handshake_ TCP e `HELLO_ACK` antes do 1.º datagrama UDP de cada cliente], [Por capturar no CORE],
+    [G1 sob perda], [Perda em L1 de 5, 10 e 20 %: chegam todas, com repetidas], [CORE a 10 % (@tab-core); _loopback_ a 15 e 20 %],
+    [G2 sob perda], [As mesmas perdas, `qos = 2`: nenhuma repetição no registo], [_Loopback_ a 20 % (@tab-g2); CORE por fazer],
+    [Retransmissão seletiva], [Só o `seq` perdido é retransmitido], [Parcial (@tab-captura)],
+    [Rajada], [1000 publicações a 500 por segundo com perda: chegam todas; vários `DATA` por `ACK`], [Por fazer no CORE],
+    [Subscritor parado], [`SIGSTOP`/`SIGCONT` menos e mais do que `evict_after`; o outro subscritor sem atraso], [_Loopback_ (@sec-perdas); CORE por fazer],
+    [Seletividade e cópia única], [Nenhum datagrama para quem não pediu ou cancelou; um por entrega com filtros sobrepostos], [_Loopback_ (@tab-entrega, @tab-g2); captura por fazer],
+    [Subscrições temporizadas], [`at` com `subscribe` e `unsubscribe`: entrega só entre os dois], [_Loopback_ (@sec-res-brokers)],
+    [Vários _brokers_], [Datagramas por publicação e pacotes de controlo em cada ligação, contra o mínimo; _flooding_ contra propagação], [_Loopback_ (@tab-brokers); captura por ligação no CORE por fazer],
+  ),
+  caption: [Observações pedidas, onde já foram feitas e o que falta repetir no CORE.],
+) <tab-plano>
 
 
 // ===== conclusao =====
 = Conclusões e trabalho futuro <sec-conc>
 
-Fechámos as duas primeiras fases em _loopback_: o sistema arranca pelo `run.sh` a partir de qualquer diretoria, estabelece a sessão SubControl antes de usar o EventCast, entrega publicações a vários subscritores com seletividade e cópia única, e escreve registos no formato e no relógio pedidos. A fiabilidade sobre UDP está implementada (`ACK` cumulativo com `sack`, retransmissão seletiva, RTO adaptativo, `drain` e expulsão), e os testes com perdas simuladas mostram a diferença entre _stop-and-wait_ e janela deslizante. Os 70 testes automáticos passam. Os cabeçalhos já reservam o que as fases seguintes pedem (dois identificadores, qos e bits de retransmissão e de encaminhamento nos `flags`).
+As quatro fases estão implementadas. O sistema arranca pelo `run.sh` a partir de qualquer diretoria, estabelece a sessão SubControl antes de usar o EventCast e escreve registos no formato e no relógio pedidos. A fiabilidade sobre UDP (`ACK` cumulativo com `sack`, retransmissão seletiva, RTO adaptativo, `drain` e expulsão) foi verificada em _loopback_ e na topologia real do CORE, onde a captura mostra a retransmissão de um único `seq`. A diferença entre G1 e G2 está numa só decisão do recetor, e os testes mostram as duas faces: com 20 % de perda os subscritores G2 nunca registam uma repetição e os G1 registam-nas. Na quarta fase, três _brokers_ em linha entregam a dois saltos, incluindo a subscrições feitas durante a execução, e a propagação de subscrições leva em cada ligação exatamente os datagramas necessários, contra 25 % a mais com _flooding_ no cenário medido, a troco de 6 a 8 mensagens de controlo por ligação. Os 88 testes automáticos passam.
 
 O que falta, por ordem:
 
-+ *Fase 2, no CORE:* repetir os testes com `tc netem` nas ligações do anel, seguir o procedimento da @sec-core e fazer as capturas pedidas e confirmar os valores dos temporizadores.
-+ *Fase 3:* tabela de duplicados no subscritor e no _broker_, que é a diferença entre G1 e G2, com os testes que a mostram.
-+ *Fase 4:* ações `at` no subscritor, sessão entre _brokers_ vizinhos e a escolha entre _flooding_ e propagação de subscrições, com a medição por ligação.
-+ Relatório: substituir as marcas "a completar" pelos resultados e rever os autores e o formato LNCS.
++ *No CORE:* repetir na topologia real o que já está verificado em _loopback_ (@tab-plano): o subscritor parado, G2 sob perda, a rajada, as capturas da sessão antes dos dados, da seletividade e dos filtros sobrepostos, e a captura em cada ligação entre _brokers_ para confirmar a @tab-brokers.
++ *Limitações conhecidas:* a eliminação de ciclos entre _brokers_ assenta no _split horizon_, suficiente numa linha mas não numa topologia com ciclos; e o RTO mínimo de 50 ms coincide com o _tick_ do _broker_, pelo que numa rede mais lenta convém confirmar estes valores com `tc netem`.
 
 #heading(numbering: none)[Referências]
 #set text(size: 9pt)

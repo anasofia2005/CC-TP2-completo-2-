@@ -56,6 +56,12 @@ class SubscriptionTable:
                 if not subs:
                     del self._by_filter[flt]
 
+    def filters(self):
+        """{filtro: qos mais forte entre os subscritores locais} (o que se anuncia)."""
+        with self._lock:
+            return {flt: max(subs.values())
+                    for flt, subs in self._by_filter.items()}
+
     def match(self, topic):
         """{session_id: qos}: uma entrada por subscritor, com o qos mais forte
         dos filtros sobrepostos que correspondem (cópia única)."""

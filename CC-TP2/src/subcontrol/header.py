@@ -70,18 +70,36 @@ def _tail_string(body, off, n):
     return _dec(body[off:off + n])
 
 
-# ---- HELLO: role(1) udp_port(2) id_len(1) id ---------------------------------
-def pack_hello(role, udp_port, node_id):
+# ---- HELLO: role(1) udp_port(2) id_len(1) id [control_port(2) se role=broker] -
+# Entre brokers, quem inicia a sessão acrescenta a sua porta de controlo: é o que o
+# identifica como o vizinho `peer = ip:porta` da configuração do outro lado.
+def pack_hello(role, udp_port, node_id, control_port=None):
     raw = _enc(node_id)
-    return struct.pack("!BHB", role, udp_port, len(raw)) + raw
+    body = struct.pack("!BHB", role, udp_port, len(raw)) + raw
+    if role == ROLE_BROKER:
+        if control_port is None:
+            raise ValueError("HELLO de broker precisa da porta de controlo")
+        body += struct.pack("!H", control_port)
+    return body
 
 
-def unpack_hello(body):
+def unpack_hello_full(body):
+    """Devolve (role, udp_port, id, control_port); control_port é None se não for broker."""
     _need(body, 4)
     role, udp_port, id_len = struct.unpack("!BHB", body[:4])
     if role not in (ROLE_PUBLISHER, ROLE_SUBSCRIBER, ROLE_BROKER):
         raise ProtocolError(f"role inválido: {role}")
-    return role, udp_port, _tail_string(body, 4, id_len)
+    if role != ROLE_BROKER:
+        return role, udp_port, _tail_string(body, 4, id_len), None
+    if len(body) != 4 + id_len + 2:
+        raise ProtocolError("HELLO de broker com tamanho errado")
+    node_id = _dec(body[4:4 + id_len])
+    (control_port,) = struct.unpack("!H", body[4 + id_len:])
+    return role, udp_port, node_id, control_port
+
+
+def unpack_hello(body):
+    return unpack_hello_full(body)[:3]
 
 
 # ---- HELLO_ACK: status(1) session_id(4) data_port(2) -------------------------
@@ -151,3 +169,31 @@ def unpack_bye(body):
     if len(body) != 1:
         raise ProtocolError("BYE com tamanho errado")
     return body[0]
+
+
+# ---- entre brokers (fase 4): anúncio e retirada de interesse ------------------
+# ROUTE_ADD: qos(1) filter_len(1) filter  — "há subscritores deste filtro do meu lado"
+# ROUTE_DEL: filter_len(1) filter         — "já não há"
+# Não são confirmados por REQ_ACK: o TCP já garante a entrega e a ordem, e assim
+# cada lado tem uma só thread a ler a ligação, sem pedidos e respostas cruzados.
+def pack_route_add(qos, flt):
+    raw = _enc(flt)
+    return struct.pack("!BB", qos, len(raw)) + raw
+
+
+def unpack_route_add(body):
+    _need(body, 2)
+    qos, n = struct.unpack("!BB", body[:2])
+    if qos not in (1, 2):
+        raise ProtocolError(f"qos inválido: {qos}")
+    return qos, _tail_string(body, 2, n)
+
+
+def pack_route_del(flt):
+    raw = _enc(flt)
+    return struct.pack("!B", len(raw)) + raw
+
+
+def unpack_route_del(body):
+    _need(body, 1)
+    return _tail_string(body, 1, body[0])

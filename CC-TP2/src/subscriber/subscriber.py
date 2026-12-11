@@ -10,9 +10,26 @@ from eventlog import EventLog
 from subcontrol import client
 from subcontrol import header as h
 
+RECV_TICK = 0.2      # s: período máximo de espera no recvfrom
+
+
+def _do_action(node_id, sess, action):
+    """Executa uma ação 'at' (subscribe ou unsubscribe). Uma falha não termina o
+    processo: o subscritor continua a receber até ao fim de duration."""
+    try:
+        if action.action == "subscribe":
+            sess.subscribe(action.qos, action.filter)
+        else:
+            sess.unsubscribe(action.filter)
+        print(f"[subscriber {node_id}] t={action.at:g}s {action.action} "
+              f"{action.filter}", file=sys.stderr, flush=True)
+    except client.SessionError as e:
+        print(f"[subscriber {node_id}] t={action.at:g}s {action.action} "
+              f"{action.filter} falhou: {e}", file=sys.stderr, flush=True)
+
 
 def run(node_id, cfg):
-    t0 = time.monotonic()
+    t0 = time.monotonic()                      # 'at' conta a partir do arranque do processo
     host, port = cfg.broker_control()
     log = EventLog(cfg.text("log"), node_id)
     try:
@@ -26,17 +43,27 @@ def run(node_id, cfg):
         log.close()
         sys.exit(1)
 
-    # TODO fase 4: executar as ações 'at' (cfg.actions()) à hora certa
+    actions = cfg.actions()                    # já vêm ordenadas por instante
+    next_action = 0
     end = t0 + cfg.number("duration")
     broker_addr = (sess.broker_ip, sess.data_port)
     receiver = Receiver()
     dedup = DedupTable()                       # só é consultada em qos 2 (G2)
     entregas = duplicados_seq = descartadas = 0
     while True:
-        remaining = end - time.monotonic()
+        now = time.monotonic()
+        # ações 'at' cujo instante já chegou
+        while next_action < len(actions) and now - t0 >= actions[next_action].at:
+            _do_action(node_id, sess, actions[next_action])
+            next_action += 1
+            now = time.monotonic()
+        remaining = end - now
         if remaining <= 0:
             break
-        sess.udp.settimeout(min(remaining, 0.2))
+        wait = min(remaining, RECV_TICK)
+        if next_action < len(actions):
+            wait = min(wait, max(0.001, t0 + actions[next_action].at - now))
+        sess.udp.settimeout(wait)
         try:
             data, addr = sess.udp.recvfrom(65535)
         except (socket.timeout, ConnectionResetError):
